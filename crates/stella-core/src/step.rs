@@ -393,10 +393,9 @@ pub struct TurnState {
     /// the original start would make the budget read as long spent before any
     /// work happened. Same reasoning as `length_continuations` starting over.
     pub(crate) started_at: std::time::Instant,
-    /// How long this turn's steps have been taking: the last model call, and
-    /// the last whole step. The deadline reserve reads the whole step, and
-    /// the length-continuation forecast reads the call
-    /// ([`StepPace`]).
+    /// How long this turn's steps have been taking ([`StepPace`]). The
+    /// deadline reserve includes a failed call's cost and leaves out a
+    /// finished park. The continuation forecast reads the last success.
     pub(crate) pace: StepPace,
     /// Steps since the [`SteeringRequery`](crate::ports::SteeringRequery)
     /// port last answered — the `since_last_query` half of the hysteresis

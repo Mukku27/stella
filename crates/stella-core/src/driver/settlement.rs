@@ -193,7 +193,8 @@ fn check_budget(
     // tools it asks for, measured by `driver::step_pace` and read off the
     // turn by the wrapper above. A reserve read off the call alone keeps 8s
     // for a step that thought for 8s and then ran `bash` for 4 minutes, and
-    // the turn then opens a step it cannot finish.
+    // the turn then opens a step it cannot finish. A failed call's cost is
+    // included, and a finished park is not.
     //
     // No safety margin is invented here: the caller owns the deadline
     // (`runtime::one_shot_budget_guard` derives it from `--turn-timeout`, which
