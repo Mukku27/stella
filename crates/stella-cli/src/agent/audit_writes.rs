@@ -292,7 +292,11 @@ mod tests {
         let before = super::dropped_audit_writes();
         let end = crate::agent::record_execution_end(&store, id, &registry, "completed", 0.0, true);
 
-        assert_eq!(super::dropped_audit_writes(), before + 1);
+        // The counter is process-wide. Another closeout in this process can
+        // add to it between the two reads, so the per-call evidence is
+        // `end.dropped`, and the counter only has to move.
+        assert!(super::dropped_audit_writes() > before);
+        assert_eq!(end.dropped.len(), 1);
         assert!(!end.write_ok, "the closeout knows the write was refused");
         let report = dropped_write_report(store.db_path(), &end.dropped);
         assert!(report.contains("MCP usage"), "{report}");
