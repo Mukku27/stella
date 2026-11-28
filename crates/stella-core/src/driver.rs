@@ -739,11 +739,8 @@ impl<'a> Engine<'a> {
             return aborted.into();
         }
 
-        // The model-call boundary. `run_model_call` spans the whole retry
-        // ladder, so `started`/`completed` bracket the *logical* call rather
-        // than each attempt — a retried call is one request from an
-        // observer's point of view, and the retries are already reported as
-        // their own `AgentEvent`s.
+        // `run_model_call` spans the retry ladder. `started`/`completed`
+        // bracket that one call. Each retry is already its own event.
         self.emit_lifecycle(bus::names::MODEL_REQUEST_STARTED, || {
             lifecycle::model_request_started_payload(
                 state.step,
@@ -751,9 +748,7 @@ impl<'a> Engine<'a> {
                 self.call_role,
             )
         });
-        // Wall clock around the whole call including its retries, because that
-        // is what a continuation would actually cost again — not the duration
-        // of the one attempt that happened to succeed.
+        // One start for the success, the failure, and the step that follows.
         let step_started = self.sleeper.now();
         let committed = match self
             .run_model_call(
@@ -768,12 +763,16 @@ impl<'a> Engine<'a> {
         {
             Ok(committed) => committed,
             Err(failure) => {
-                // A context overflow may arm a recovery rung instead of
-                // aborting (`driver::overflow_recovery`, #2680): `None` means
-                // re-run the step against the clamped compaction budget.
+                // Overflow recovery (`overflow_recovery`): `None` re-runs and
+                // records the call. An abort ends the turn and records nothing.
                 return match self.settle_model_call_failure(failure, state, events) {
                     Some(aborted) => aborted,
-                    None => StepOutcome::Continue,
+                    None => {
+                        state
+                            .pace
+                            .observe_failure(self.sleeper.now().duration_since(step_started));
+                        StepOutcome::Continue
+                    }
                 };
             }
         };
@@ -832,17 +831,17 @@ impl<'a> Engine<'a> {
             return completed.into();
         }
 
-        // A tool may have asked to park the turn (#1471, `driver::waiting`):
-        // the engine probes on its own clock and the model wakes to the
-        // delta. `Some` only when cancelled while parked.
+        // A finished park is outside the next step (`step_pace`). A cancel
+        // ends the turn here, with no forecast recorded.
+        let before_park = self.sleeper.now();
         if let Some(cancelled) = self.maybe_park(state, events).await {
             return cancelled;
         }
-
-        // The whole step, tools and park included: the reserve (`step_pace`).
+        let now = self.sleeper.now();
+        let park = now.duration_since(before_park);
         state
             .pace
-            .observe_step(self.sleeper.now().duration_since(step_started));
+            .observe_step(now.duration_since(step_started), park);
 
         // Advanced only by a step that committed and continued, so the index
         // a checkpoint carries is always "the step that runs next".
