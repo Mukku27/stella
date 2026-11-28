@@ -121,6 +121,9 @@ use crate::conn::OptionalExt as _;
 //   event_stream
 //               the structural rules a recorded `AgentEvent` stream obeys,
 //               and the reader that checks a recording against them
+//   file_lock_sweep
+//               age sweep of file_locks: a live pid is kept, an unparsable
+//               holder past the cutoff is deleted
 //   export      the `/export` telemetry dump and `stella stats`' usage
 //               aggregate, plus the `ExportScope` that decides whether either
 //               covers one session or the whole workspace (#2558)
@@ -146,6 +149,7 @@ mod dispatch;
 mod error;
 mod event_clock;
 mod event_write;
+mod file_lock_sweep;
 mod git_env;
 mod migrations;
 mod private;
@@ -1449,17 +1453,12 @@ impl Store {
         Ok(released)
     }
 
-    /// Crash hygiene: release claims older than `max_age_secs` regardless of
-    /// holder. A crashed process cannot release its own claims, and a stale
-    /// claim would block every future writer of that path forever — age is
-    /// the one signal that works across processes and reboots (mirroring the
-    /// session registry's dead-pid downgrade). Returns how many were swept.
+    /// Release claims older than `max_age_secs`. A crashed process cannot
+    /// release its own, and a stale claim would block every later writer of
+    /// that path. A live pid is kept. An unparsable holder is still swept
+    /// by age. Returns how many rows were deleted.
     pub fn prune_stale_file_locks(&self, max_age_secs: u64) -> Result<usize> {
-        let swept = self.lock().execute(
-            "DELETE FROM file_locks WHERE acquired_at < datetime('now', ?)",
-            params![format!("-{max_age_secs} seconds")],
-        )?;
-        Ok(swept)
+        file_lock_sweep::prune_stale_file_locks(self, max_age_secs)
     }
 
     /// Release every claim whose holding process is provably gone. Returns
@@ -1470,13 +1469,11 @@ impl Store {
     /// every later run in that workspace fails with a `ClaimConflict` naming
     /// a run id that no longer exists — with no way to clear it.
     ///
-    /// Liveness is exact where the age sweep ([`Store::prune_stale_file_locks`])
-    /// is only a heuristic, because every holder identity is
-    /// `<owner>/<lane-or-task>` and the owner ends in the minting process's pid
-    /// (`ses-<ms>-<pid>/<lane>`, `fleet-<ms>-<pid>/<task>`). It is also the
-    /// safer default: the age sweep cannot tell a long-running healthy run from
-    /// a dead one, and `acquire_file_lock` never refreshes `acquired_at`, so a
-    /// long run's own live claims eventually look stale to it.
+    /// Every holder identity is `<owner>/<lane-or-task>` and the owner ends
+    /// in the minting process's pid (`ses-<ms>-<pid>/<lane>`,
+    /// `fleet-<ms>-<pid>/<task>`). This pass frees a dead pid with no age
+    /// cutoff. [`Store::prune_stale_file_locks`] keeps a live pid and still
+    /// deletes an old unparsable holder.
     ///
     /// An identity that does not parse is assumed **alive**: a stale refusal
     /// the user can wait out beats reaping a live rival's claims mid-edit.
