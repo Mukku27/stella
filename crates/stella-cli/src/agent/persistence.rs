@@ -588,16 +588,11 @@ pub(crate) fn record_execution_end(
     }) {
         projections.push(missed);
     }
-    // `sync_to_usage_default` returns a bool. False is a hub that did not
-    // take the row, including an in-memory store, which has no hub. The bool
-    // has no SQLite code, and the function is not asked again: a second call
-    // would open the hub twice.
-    if !store.sync_to_usage_default(execution_id) {
-        projections.push(DroppedWrite::without_code(
-            "usage hub sync",
-            "the usage hub sync returned false; the sync did not complete",
-        ));
-    }
+    // `sync_to_usage_default` returns false for an in-memory store and when
+    // the hub cannot be opened. That false is the no-op its contract
+    // promises, so a turn must not warn. The bool cannot name a SQLite
+    // failure, and a second call would open the hub twice.
+    let _ = store.sync_to_usage_default(execution_id);
     if let Err(message) =
         crate::enterprise_telemetry::enqueue_finalized_execution(store, execution_id)
     {
