@@ -22,12 +22,18 @@
 //! close to the 1500-line ratchet (AGENTS.md § "God files — plan around them,
 //! never into them") — new logic lands in a sibling.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use colored::Colorize;
 use stella_store::Store;
 use stella_tools::ToolRegistry;
 
-use super::{record_execution_end, warn_dropped_audit_writes, warn_store_write_failed};
+use super::audit_writes::{
+    DroppedWrite, audit_drop_warning, dropped_write_report, warn_dropped_audit_writes,
+};
+use super::persistence::ExecutionEndOutcome;
+use super::record_execution_end;
 use crate::config::Config;
 
 /// How one turn ended, as the `executions` row records it.
@@ -55,6 +61,10 @@ pub(crate) struct TurnOutcomeRecord<'a> {
 ///
 /// An **aborted** turn is marked too: the deck's own boundary has never
 /// conditioned the mark on the outcome.
+///
+/// The returned text is the warning, without the mark printed in front of
+/// each sentence. It is empty when the audit writes landed, the record is
+/// complete, and every projection write landed.
 pub(crate) fn close_turn(
     cfg: &Config,
     store: &Option<Arc<Store>>,
@@ -62,8 +72,8 @@ pub(crate) fn close_turn(
     registry: &ToolRegistry,
     session_id: Option<&str>,
     outcome: TurnOutcomeRecord<'_>,
-) {
-    if let Some((execution_store, id)) = execution {
+) -> String {
+    let warning = if let Some((execution_store, id)) = execution {
         let end = record_execution_end(
             execution_store,
             *id,
@@ -72,21 +82,241 @@ pub(crate) fn close_turn(
             outcome.cost_usd,
             outcome.persistence_complete,
         );
-        if end.dropped.is_empty() {
-            // No write failed, so there is no error to report. The record is
-            // short because the turn was cancelled, or because an event never
-            // reached the journal.
-            if !end.fully_recorded() {
-                warn_store_write_failed("the audit record (agent uses / MCP usage / outcome)");
-            }
+        let path = execution_store.db_path();
+        let warning =
+            execution_end_warning(outcome.label, outcome.persistence_complete, &end, path);
+        // The audit lines go through the shared printer, which names the
+        // SQLite code. The rest of `warning` is what that printer does not
+        // cover: a short record with no refused audit write, and projection
+        // writes.
+        if !end.dropped.is_empty() {
+            warn_dropped_audit_writes(path, &end.dropped);
+            let audit = audit_drop_warning(path, &end.dropped);
+            let rest = warning
+                .strip_prefix(audit.as_str())
+                .unwrap_or(warning.as_str());
+            emit_warning(rest);
         } else {
-            // A write was turned away. That is the part a person can act on,
-            // so name the file, the result code, and whether we asked again.
-            warn_dropped_audit_writes(execution_store.db_path(), &end.dropped);
+            emit_warning(&warning);
         }
-    }
+        warning
+    } else {
+        String::new()
+    };
     if let Some(session_id) = session_id {
         cfg.durability
             .mark_turn_end(store, session_id, execution.as_ref().map(|(_, id)| *id));
+    }
+    warning
+}
+
+/// Why the audit record is short when no audit write was refused, plus any
+/// projection write that did not land.
+fn execution_end_warning(
+    label: &str,
+    persistence_complete: bool,
+    end: &ExecutionEndOutcome,
+    db_path: Option<&Path>,
+) -> String {
+    let mut warning = String::new();
+    if !end.dropped.is_empty() {
+        warning.push_str(&audit_drop_warning(db_path, &end.dropped));
+    } else if !end.fully_recorded() {
+        warning.push_str(&short_record_lines(label, persistence_complete));
+    }
+    warning.push_str(&projection_lines(db_path, &end.projections));
+    warning
+}
+
+/// A cancelled turn's provider usage is unknown. A lossy journal did not hold
+/// every event. Neither of those is a store write that failed.
+fn short_record_lines(label: &str, persistence_complete: bool) -> String {
+    let mut lines = String::new();
+    if !persistence_complete {
+        lines.push_str("the journal did not hold every event of this turn\n");
+    }
+    if label == "cancelled" {
+        lines.push_str("a cancelled turn's provider usage is unknown\n");
+    }
+    lines
+}
+
+/// Projection losses. A row SQLite refused keeps the store-write sentence and
+/// its result code. A loss with no code, such as the usage hub's bool or a
+/// telemetry string, is reported with its own message.
+fn projection_lines(db_path: Option<&Path>, projections: &[DroppedWrite]) -> String {
+    if projections.is_empty() {
+        return String::new();
+    }
+    let mut lines = String::new();
+    if projections.iter().any(|write| write.has_sqlite_code()) {
+        lines.push_str(
+            "store write failed — a turn-end projection for this execution is incomplete\n",
+        );
+    }
+    lines.push_str(&dropped_write_report(db_path, projections));
+    lines
+}
+
+fn emit_warning(text: &str) {
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') {
+            eprintln!("{line}");
+        } else {
+            eprintln!("  {} {line}", "⚠".yellow());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use stella_protocol::AgentEvent;
+    use stella_store::Store;
+    use stella_tools::ToolRegistry;
+
+    use super::{TurnOutcomeRecord, close_turn};
+
+    fn config() -> crate::config::Config {
+        crate::config::Config::for_tests(crate::config::PROVIDERS[0].clone(), "m".into())
+    }
+
+    fn close_on(store: Arc<Store>, id: i64, label: &str, persistence_complete: bool) -> String {
+        let root = tempfile::tempdir().expect("root");
+        let registry = ToolRegistry::new(root.path().to_path_buf());
+        close_turn(
+            &config(),
+            &None,
+            &Some((store, id)),
+            &registry,
+            None,
+            TurnOutcomeRecord {
+                label,
+                cost_usd: 0.0,
+                persistence_complete,
+            },
+        )
+    }
+
+    fn close_memory(label: &str, persistence_complete: bool) -> String {
+        let store = Arc::new(Store::in_memory().expect("store"));
+        let id = store
+            .begin_execution("run", "prompt", "anthropic", "claude")
+            .expect("execution");
+        close_on(store, id, label, persistence_complete)
+    }
+
+    /// A cancelled turn whose writes landed. The provider total is unknown,
+    /// and the warning has to say that instead of claiming a store write failed.
+    #[test]
+    fn a_cancelled_turn_whose_writes_landed_does_not_say_a_store_write_failed() {
+        let warning = close_memory("cancelled", true);
+        assert!(!warning.contains("store write failed"), "{warning}");
+        assert!(warning.contains("cancelled"), "{warning}");
+        assert!(warning.contains("usage"), "{warning}");
+    }
+
+    /// A completed turn whose journal missed an event. The warning names the
+    /// journal. It does not claim a store write failed.
+    #[test]
+    fn a_lossy_journal_names_the_journal() {
+        let warning = close_memory("completed", false);
+        assert!(!warning.contains("store write failed"), "{warning}");
+        assert!(warning.contains("journal"), "{warning}");
+        assert!(warning.contains("event"), "{warning}");
+    }
+
+    /// A refused audit write still names the SQLite code.
+    #[test]
+    fn a_refused_audit_write_still_names_its_code() {
+        let store = Arc::new(Store::in_memory().expect("store"));
+        let id = store
+            .begin_execution("run", "p", "anthropic", "claude")
+            .expect("execution");
+        let root = tempfile::tempdir().expect("root");
+        let registry = ToolRegistry::new(root.path().to_path_buf());
+        stella_store::mcp_usage::push_usage(
+            &registry.mcp_usage_ledger(),
+            stella_store::mcp_usage::McpUsageRecord::new("github", "search_issues", "", 1),
+        );
+        store
+            .record_mcp_usage(
+                id,
+                &[stella_store::McpUsageRow {
+                    server: "github".into(),
+                    tool: "search_issues".into(),
+                    reason: String::new(),
+                    called_at_ms: 1,
+                }],
+            )
+            .expect("occupy the seq");
+        let warning = close_turn(
+            &config(),
+            &None,
+            &Some((store, id)),
+            &registry,
+            None,
+            TurnOutcomeRecord {
+                label: "completed",
+                cost_usd: 0.0,
+                persistence_complete: true,
+            },
+        );
+        assert!(warning.contains("store write failed"), "{warning}");
+        assert!(warning.contains("MCP usage"), "{warning}");
+        assert!(warning.contains("ConstraintViolation"), "{warning}");
+    }
+
+    /// A tool-call projection that SQLite refuses is reported with that error,
+    /// and it is not counted as an audit-record hole.
+    #[test]
+    fn a_refused_tool_call_projection_is_reported_with_its_error() {
+        let root = tempfile::tempdir().expect("workspace");
+        let store = Arc::new(Store::open(root.path()).expect("store"));
+        let id = store
+            .begin_execution("run", "prompt", "anthropic", "claude")
+            .expect("execution");
+        assert!(crate::agent::persist_event(
+            &store,
+            id,
+            0,
+            &AgentEvent::ToolStart {
+                call: stella_protocol::ToolCall {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": "a.rs"}),
+                },
+                sub_agent_id: None,
+                task_id: None,
+            },
+            "anthropic",
+        ));
+        let path = store.db_path().expect("file store").to_path_buf();
+        let conn = rusqlite::Connection::open(&path).expect("second connection");
+        conn.execute_batch("DROP TABLE tool_calls;")
+            .expect("drop the projection table");
+        drop(conn);
+
+        let before = crate::agent::audit_writes::dropped_audit_writes();
+        let warning = close_on(Arc::clone(&store), id, "completed", true);
+        assert_eq!(
+            crate::agent::audit_writes::dropped_audit_writes(),
+            before,
+            "a projection miss is not an audit-record hole"
+        );
+        assert!(warning.contains("tool calls"), "{warning}");
+        assert!(warning.contains("store write failed"), "{warning}");
+        // A second connection dropping the table surfaces either the missing
+        // table or a schema change on the store's cached statement.
+        assert!(
+            warning.contains("no such table")
+                || warning.contains("SchemaChanged")
+                || warning.contains("schema has changed"),
+            "{warning}"
+        );
     }
 }

@@ -63,13 +63,11 @@ pub(crate) mod tool_stack;
 pub(crate) mod tools;
 mod turn;
 mod turn_close;
-// The count of audit writes that were lost, and the warnings that name them.
-// A turn that could not write its own record says so through these. The turn
-// close-out sets the count. The run summary prints it. The self-driving loop
-// adds it up over a run.
+// The count of audit writes that were lost. The turn close-out sets the
+// count. The run summary prints it. The self-driving loop adds it up over a
+// run.
 pub(crate) use audit_writes::{
     DroppedWrite, dropped_write_report, note_child_dropped_audit_writes, take_dropped_audit_writes,
-    warn_dropped_audit_writes, warn_store_write_failed,
 };
 pub(crate) use budget::{build_budget_guard, remaining_budget, settle_reflection_budget};
 pub(crate) use graph_view::{graph_query_snapshot, graph_snapshot, graph_snapshot_focus};
