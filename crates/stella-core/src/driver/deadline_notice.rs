@@ -112,13 +112,22 @@ pub(crate) struct DeadlineNotices {
 }
 
 impl DeadlineNotices {
+    /// Store `remaining_ms` as this turn's budget the first time it is read.
+    ///
+    /// [`push_if_due`] calls this while a tool call is open, and [`Self::due`]
+    /// calls it on every reading. A budget already stored is left as it is:
+    /// the first remaining time is the budget the ladder uses.
+    fn latch_budget(&mut self, remaining_ms: u64) -> u64 {
+        *self.budget_ms.get_or_insert(remaining_ms)
+    }
+
     /// The notice due at `remaining_ms`, or `None` when none is.
     ///
     /// Returns the text for the *tightest* newly-crossed threshold and marks
     /// every threshold at or above it as delivered, so a step that skips past
     /// two of them costs one message rather than two.
     pub(crate) fn due(&mut self, remaining_ms: u64) -> Option<String> {
-        let budget_ms = *self.budget_ms.get_or_insert(remaining_ms);
+        let budget_ms = self.latch_budget(remaining_ms);
         let bands = thresholds_for(budget_ms);
         let crossed = bands
             .iter()
@@ -132,16 +141,58 @@ impl DeadlineNotices {
     }
 }
 
+/// Whether `messages` holds a tool call no result has answered.
+///
+/// The walk matches [`crate::step::close_open_tool_calls`]. An assistant
+/// message adds each call id to the open list. A tool result removes the
+/// latest open id equal to its own. System and user messages are ignored,
+/// and a result id that matches nothing is ignored. One result closes one
+/// id, the latest when the same id is open more than once.
+fn holds_unanswered_tool_call(messages: &[stella_protocol::CompletionMessage]) -> bool {
+    let mut open: Vec<&str> = Vec::new();
+    for entry in messages {
+        match entry.role {
+            stella_protocol::MessageRole::Assistant => {
+                open.extend(entry.tool_calls.iter().map(|call| call.call_id.as_str()));
+            }
+            stella_protocol::MessageRole::Tool => {
+                for result in &entry.tool_results {
+                    if let Some(position) = open
+                        .iter()
+                        .rposition(|call_id| *call_id == result.call_id.as_str())
+                    {
+                        open.remove(position);
+                    }
+                }
+            }
+            stella_protocol::MessageRole::System | stella_protocol::MessageRole::User => {}
+        }
+    }
+    !open.is_empty()
+}
+
 /// Append the deadline notice due at `now`, if one is.
 ///
 /// The whole effect lives here rather than at the call site so `driver.rs`
 /// carries one line: it is a god file closed to growth, and this module is
 /// where the decision belongs anyway.
+///
+/// An open tool call defers the notice. [`holds_unanswered_tool_call`] uses
+/// the same scan as [`crate::step::close_open_tool_calls`]. While an id is
+/// open, [`push_if_due`] stores the remaining time with
+/// [`DeadlineNotices::latch_budget`] and returns before
+/// [`DeadlineNotices::due`]. `due` marks the rung spent. Once every open id
+/// has a result, the same rung is offered and the notice is appended after
+/// that result.
 pub(crate) fn push_if_due(state: &mut crate::step::TurnState, now: std::time::Instant) {
     let Some(remaining) = state.budget.deadline_remaining(now) else {
         return;
     };
     let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    if holds_unanswered_tool_call(&state.messages) {
+        state.deadline_notices.latch_budget(remaining_ms);
+        return;
+    }
     if let Some(notice) = state.deadline_notices.due(remaining_ms) {
         state
             .messages
@@ -210,7 +261,12 @@ fn remaining_phrase(remaining_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use stella_protocol::{CompletionMessage, MessageRole, ToolCall, ToolOutput, ToolResult};
+
     use super::*;
+    use crate::{BudgetGuard, EngineConfig, TurnState};
 
     /// A turn opens with its whole budget in hand, and the ladder must say
     /// nothing at the starting line however short that budget is.
@@ -362,5 +418,321 @@ mod tests {
         notices.due(840_000);
         assert!(notices.due(110_000).is_some());
         assert!(notices.due(580_000).is_none());
+    }
+
+    fn assistant_calls(ids: &[&str]) -> CompletionMessage {
+        CompletionMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: ids
+                .iter()
+                .map(|call_id| ToolCall {
+                    call_id: (*call_id).to_string(),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                })
+                .collect(),
+            tool_results: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn tool_answer(call_id: &str) -> CompletionMessage {
+        CompletionMessage {
+            role: MessageRole::Tool,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_results: vec![ToolResult {
+                call_id: call_id.to_string(),
+                output: ToolOutput::ok("done"),
+            }],
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A turn whose deadline is `budget_ms` after the returned instant.
+    fn turn_with_deadline(
+        messages: Vec<CompletionMessage>,
+        budget_ms: u64,
+    ) -> (TurnState, Instant) {
+        let start = Instant::now();
+        let mut budget = BudgetGuard::new(stella_protocol::BudgetMode::Off, None, None);
+        budget.set_task_deadline(Some(start + Duration::from_millis(budget_ms)));
+        let state = TurnState::new(messages, budget, &EngineConfig::default(), start);
+        (state, start)
+    }
+
+    fn at_remaining(start: Instant, budget_ms: u64, remaining_ms: u64) -> Instant {
+        start + Duration::from_millis(budget_ms - remaining_ms)
+    }
+
+    fn notice_texts(state: &TurnState) -> Vec<&str> {
+        state
+            .messages
+            .iter()
+            .filter(|message| message.content.starts_with(DEADLINE_MARKER_PREFIX))
+            .map(|message| message.content.as_str())
+            .collect()
+    }
+
+    fn user_count(state: &TurnState) -> usize {
+        state
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .count()
+    }
+
+    /// 840000ms. `thresholds_for` cuts that budget at 588000, 294000 and 120000.
+    const BENCHMARK_BUDGET_MS: u64 = 840_000;
+
+    #[test]
+    fn a_deferred_notice_is_the_same_rung_once_the_call_is_answered() {
+        let (mut state, start) = turn_with_deadline(
+            vec![CompletionMessage::user("the task")],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        assert!(
+            notice_texts(&state).is_empty(),
+            "the starting line, with no open call, sends nothing"
+        );
+
+        state.messages.push(assistant_calls(&["call-1"]));
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "an open call at 250000ms remaining sends nothing"
+        );
+
+        state.messages.push(tool_answer("call-1"));
+        let before = state.messages.len();
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert_eq!(
+            state.messages.len(),
+            before + 1,
+            "one notice once the call is answered"
+        );
+        let notice = state.messages.last().expect("the notice");
+        assert_eq!(notice.role, MessageRole::User);
+        assert_eq!(
+            state.messages[before - 1].role,
+            MessageRole::Tool,
+            "the notice follows the tool result"
+        );
+        let text = notice.content.as_str();
+        assert!(
+            text.contains("Start writing up"),
+            "250000 ms remaining on an 840000 budget is the writing-up rung from \
+             thresholds_for: {text}"
+        );
+
+        let before = state.messages.len();
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 200_000),
+        );
+        assert_eq!(
+            state.messages.len(),
+            before,
+            "200000ms remaining is the same rung and appends nothing"
+        );
+    }
+
+    /// The first push is above every band, so the test fails if the deferral
+    /// stops latching. With the 840000ms reading stored, 580000ms remaining is
+    /// the `prefer finishing` rung. Stored as its own budget, 580000ms sits
+    /// above every band `thresholds_for` cuts from it, and `push_if_due`
+    /// appends nothing.
+    #[test]
+    fn a_deferred_notice_keeps_the_budget_from_the_first_reading() {
+        let (mut state, start) =
+            turn_with_deadline(vec![assistant_calls(&["call-1"])], BENCHMARK_BUDGET_MS);
+        push_if_due(&mut state, start);
+        assert!(
+            notice_texts(&state).is_empty(),
+            "an open call at the start of an 840000ms deadline sends nothing"
+        );
+
+        state.messages.push(tool_answer("call-1"));
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 580_000),
+        );
+        let notices = notice_texts(&state);
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice after the call is answered: {notices:?}"
+        );
+        let text = notices[0];
+        assert!(
+            text.contains("prefer finishing"),
+            "580000 ms remaining on the latched 840000 budget: {text}"
+        );
+    }
+
+    #[test]
+    fn a_paired_transcript_still_receives_a_due_notice() {
+        let (mut state, start) = turn_with_deadline(
+            vec![
+                CompletionMessage::user("the task"),
+                CompletionMessage::assistant("the answer so far"),
+            ],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        assert!(
+            notice_texts(&state).is_empty(),
+            "the starting line latches 840000ms and sends nothing"
+        );
+
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 580_000),
+        );
+        let notices = notice_texts(&state);
+        assert_eq!(notices.len(), 1, "one user notice: {notices:?}");
+        let text = notices[0];
+        assert!(
+            text.contains("prefer finishing"),
+            "580000 ms remaining on the latched 840000 budget: {text}"
+        );
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(|message| message.role == MessageRole::User
+                    && message.content.starts_with(DEADLINE_MARKER_PREFIX))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn two_open_ids_stay_quiet() {
+        // The first push latches 840000ms, above every band. 250000ms on that
+        // budget is a rung, so silence here is the two open calls.
+        let (mut state, start) = turn_with_deadline(
+            vec![assistant_calls(&["call-a", "call-b"])],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "two unanswered calls produce no notice"
+        );
+    }
+
+    #[test]
+    fn one_of_two_answered_stays_quiet_until_the_sibling_is_answered() {
+        let (mut state, start) = turn_with_deadline(
+            vec![assistant_calls(&["first", "second"])],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        state.messages.push(tool_answer("first"));
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "one open sibling keeps the notice off the transcript"
+        );
+
+        state.messages.push(tool_answer("second"));
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        let notices = notice_texts(&state);
+        assert_eq!(
+            notices.len(),
+            1,
+            "the rung fires once both calls are answered: {notices:?}"
+        );
+        let text = notices[0];
+        assert!(
+            text.contains("Start writing up"),
+            "250000 ms remaining on an 840000 budget is the writing-up rung from \
+             thresholds_for: {text}"
+        );
+    }
+
+    #[test]
+    fn two_assistant_messages_with_the_same_id_and_one_result_stay_open() {
+        // One result closes only the latest copy of an id. 250000ms on the
+        // latched 840000ms budget would speak if both copies were closed.
+        let (mut state, start) = turn_with_deadline(
+            vec![
+                assistant_calls(&["same"]),
+                assistant_calls(&["same"]),
+                tool_answer("same"),
+            ],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "one result leaves the earlier copy of the id open"
+        );
+    }
+
+    #[test]
+    fn an_unknown_result_id_leaves_the_real_call_open() {
+        let (mut state, start) = turn_with_deadline(
+            vec![assistant_calls(&["real"]), tool_answer("unknown")],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "a result id that matches nothing leaves the real call open"
+        );
+    }
+
+    #[test]
+    fn a_user_message_between_the_assistant_and_the_end_does_not_get_a_second_user_notice() {
+        let (mut state, start) = turn_with_deadline(
+            vec![
+                assistant_calls(&["call-1"]),
+                CompletionMessage::user("a note between the call and the end"),
+            ],
+            BENCHMARK_BUDGET_MS,
+        );
+        push_if_due(&mut state, start);
+        let users_before = user_count(&state);
+        push_if_due(
+            &mut state,
+            at_remaining(start, BENCHMARK_BUDGET_MS, 250_000),
+        );
+        assert_eq!(
+            user_count(&state),
+            users_before,
+            "the user message already in the tail is not joined by a deadline notice"
+        );
+        assert!(
+            notice_texts(&state).is_empty(),
+            "a user message does not close the call or add a notice"
+        );
     }
 }

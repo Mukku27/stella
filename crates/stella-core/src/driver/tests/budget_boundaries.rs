@@ -6,6 +6,7 @@
 //! with a slow tool stops the turn before the deadline instead of after it.
 
 use super::*;
+use crate::driver::deadline_notice::DEADLINE_MARKER_PREFIX;
 
 /// The call id the two pairing witnesses below start their transcript with and
 /// then look for an answer to.
@@ -110,7 +111,21 @@ async fn a_past_deadline_abort_hands_back_a_well_paired_transcript() {
     let sleeper = PausedSleeper;
     let seams = TurnCapabilities::none();
     let engine = Engine::assemble(&provider, &tools, EngineConfig::default(), &sleeper, seams);
+    // The second id lives only in this test. The shared fixture still carries
+    // one, which is what the dollar-budget witness reads.
+    let second_call_id = "second-dangling-call";
     let mut messages = transcript_with_an_unanswered_tool_call();
+    messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == MessageRole::Assistant)
+        .expect("the fixture's assistant")
+        .tool_calls
+        .push(ToolCall {
+            call_id: second_call_id.into(),
+            name: "bash".into(),
+            input: serde_json::json!({}),
+        });
     let mut budget = BudgetGuard::new(BudgetMode::Off, None, None);
     budget.set_task_deadline(Some(
         std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -131,6 +146,131 @@ async fn a_past_deadline_abort_hands_back_a_well_paired_transcript() {
     assert!(
         answers_the_dangling_call(&messages),
         "a deadline abort must answer the open tool_use it hands back: {messages:?}"
+    );
+    let assistant = messages
+        .iter()
+        .position(|message| {
+            message.role == MessageRole::Assistant && !message.tool_calls.is_empty()
+        })
+        .expect("the assistant that opened the calls");
+    let adjacent = messages
+        .get(assistant + 1)
+        .expect("a message follows the assistant that opened the calls");
+    assert_eq!(
+        adjacent.role,
+        MessageRole::Tool,
+        "the message immediately after the assistant is the tool result: {messages:?}"
+    );
+    assert_eq!(
+        adjacent
+            .tool_results
+            .iter()
+            .map(|result| result.call_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![DANGLING_CALL_ID, second_call_id],
+        "result ids follow encounter order: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|message| !message.content.starts_with(DEADLINE_MARKER_PREFIX)),
+        "a past deadline with an open call appends no deadline notice: {messages:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_past_deadline_abort_keeps_a_partial_answer_adjacent() {
+    // One of the two calls is already answered. The deadline abort closes the
+    // other beside it.
+    let first_id = "first-call";
+    let second_id = "second-call";
+    let provider = provider_that_must_not_be_called();
+    let provider_calls = provider.calls.clone();
+    let tools = CountingTools {
+        calls: Arc::new(AtomicU32::new(0)),
+    };
+    let sleeper = PausedSleeper;
+    let seams = TurnCapabilities::none();
+    let engine = Engine::assemble(&provider, &tools, EngineConfig::default(), &sleeper, seams);
+    let mut messages = vec![
+        CompletionMessage::system("sys"),
+        CompletionMessage::user("the task"),
+        CompletionMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    call_id: first_id.into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                },
+                ToolCall {
+                    call_id: second_id.into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({}),
+                },
+            ],
+            tool_results: Vec::new(),
+            attachments: Vec::new(),
+        },
+        CompletionMessage {
+            role: MessageRole::Tool,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_results: vec![ToolResult {
+                call_id: first_id.into(),
+                output: ToolOutput::ok("answered"),
+            }],
+            attachments: Vec::new(),
+        },
+    ];
+    let mut budget = BudgetGuard::new(BudgetMode::Off, None, None);
+    budget.set_task_deadline(Some(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    ));
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    let outcome = engine.run_turn(&mut messages, &mut budget, &tx).await;
+
+    assert!(
+        matches!(outcome, TurnOutcome::Aborted { ref reason, .. } if reason.contains("deadline")),
+        "expected the deadline abort, got {outcome:?}"
+    );
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        0,
+        "a task past its deadline stops before the next call"
+    );
+    let assistant = messages
+        .iter()
+        .position(|message| {
+            message.role == MessageRole::Assistant && !message.tool_calls.is_empty()
+        })
+        .expect("the assistant that opened the calls");
+    let after = &messages[assistant + 1..];
+    assert!(
+        after
+            .iter()
+            .all(|message| message.role == MessageRole::Tool),
+        "only tool messages follow the assistant, with no user message between them: {after:?}"
+    );
+    assert!(
+        after.first().is_some_and(|message| {
+            message
+                .tool_results
+                .iter()
+                .any(|result| result.call_id == first_id)
+        }),
+        "the first tool message answers {first_id}: {after:?}"
+    );
+    assert!(
+        after.last().is_some_and(|message| {
+            message
+                .tool_results
+                .iter()
+                .any(|result| result.call_id == second_id)
+        }),
+        "the last tool message answers {second_id}: {after:?}"
     );
 }
 
