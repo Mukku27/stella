@@ -546,6 +546,74 @@ async fn a_batch_that_fails_midway_writes_nothing() {
     );
 }
 
+/// A write error after an earlier file in the batch was replaced puts that
+/// file's original bytes back. `b.rs` is mode `0o444`, so its write fails
+/// after the read and the staleness check, and `a.rs` has already been
+/// replaced.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_batch_write_failure_restores_files_already_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let original_a = "let alpha = 1;\n";
+    let original_b = "let beta = 2;\n";
+    let path_a = dir.path().join("a.rs");
+    let path_b = dir.path().join("b.rs");
+    std::fs::write(&path_a, original_a).unwrap();
+    std::fs::write(&path_b, original_b).unwrap();
+    std::fs::set_permissions(&path_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&path_b, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let out = EditFile::default()
+        .execute(
+            &serde_json::json!({"edits": [
+                {"path": "a.rs", "old_string": "let alpha = 1;", "new_string": "let alpha = 10;"},
+                {"path": "b.rs", "old_string": "let beta = 2;", "new_string": "let beta = 20;"}
+            ]}),
+            &cx(dir.path()),
+        )
+        .await;
+    let ToolOutput::Error { message, class } = out else {
+        panic!("the read-only file must fail the batch write: {out:?}");
+    };
+    assert_eq!(
+        class,
+        Some(stella_protocol::ErrorClass::Environment),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path_a).unwrap(),
+        original_a,
+        "a.rs must hold its original bytes after the failed batch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path_b).unwrap(),
+        original_b,
+        "b.rs was never written"
+    );
+    assert!(
+        message.contains("a.rs"),
+        "the restored file's path must be named: {message}"
+    );
+    assert!(
+        message.contains("b.rs"),
+        "the file whose write failed must be named: {message}"
+    );
+    assert!(
+        message.contains("restored"),
+        "the error must say the replaced files were restored: {message}"
+    );
+    assert!(
+        !message.contains("all or nothing"),
+        "a failed write must not use the success wording: {message}"
+    );
+    assert!(
+        !message.contains("Nothing was written"),
+        "a file was replaced and then restored: {message}"
+    );
+}
+
 /// Two edits to one file compose in order, so the second sees the first.
 /// That is what lets a single call rename a symbol and then edit the line
 /// that now mentions it.

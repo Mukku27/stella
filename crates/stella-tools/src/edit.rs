@@ -557,15 +557,13 @@ impl EditFile {
     }
 
     /// Apply several edits as one change: compose every replacement in memory,
-    /// and touch the disk only once all of them have landed.
+    /// and write only after every edit has been checked.
     ///
-    /// **All-or-nothing is the whole point.** A `sed -i` chain applies edit 1,
-    /// fails edit 2, and leaves a tree that neither the model nor the turn's
-    /// diff can describe — the model must now work out which half happened
-    /// before it can retry. Here a miss writes nothing, so a failed batch costs
-    /// a retry instead of a repair. That is a guarantee the shell cannot offer
-    /// at any length, which is what makes this the better tool rather than
-    /// merely the sanctioned one.
+    /// A miss during that check writes nothing. A `sed -i` chain applies edit
+    /// 1, fails edit 2, and leaves a tree that neither the model nor the
+    /// turn's diff can describe. A write that fails restores the files this
+    /// batch already replaced. A restore that fails leaves the new bytes in
+    /// place, and the error names that file.
     ///
     /// Edits compose **in order**, so a second edit to a file sees the first.
     /// That is what lets one call rename a symbol and then edit the line that
@@ -717,24 +715,31 @@ impl EditFile {
 
         let mut report = Vec::with_capacity(pending.len());
         let mut changes = Vec::with_capacity(pending.len());
-        for (file, handle) in pending.iter().zip(handles) {
-            if let Err(e) = crate::durable_write::write_file_durably_at(
-                handle,
+        let mut written = Vec::new();
+        for (index, (file, handle)) in pending.iter().zip(&handles).enumerate() {
+            if let Err(error) = crate::durable_write::write_file_durably_at(
+                Arc::clone(handle),
                 file.path.clone(),
                 file.content.as_bytes().to_vec(),
                 false,
             )
             .await
             {
-                return ToolOutput::classified_error(
-                    stella_protocol::ErrorClass::Environment,
-                    format!("failed to write `{}`: {e}", file.path),
-                );
+                return restore_replaced(
+                    &self.ledger,
+                    &pending,
+                    &handles,
+                    &written,
+                    &file.path,
+                    &error,
+                )
+                .await;
             }
             // The model knows the bytes it just produced — record them so its
             // own edit is never later misattributed as drift.
             self.ledger
                 .record_known(&file.scope_root, &file.path, &file.content);
+            written.push(index);
             report.push(format!(
                 "{} — {} edit(s), file sha256/8 {}",
                 file.path,
@@ -803,6 +808,78 @@ impl EditFile {
                  copy old_string byte-exact. Nothing was written."
             ),
         }
+    }
+}
+
+/// Put back every file this batch already replaced, in write order.
+///
+/// `record_known` runs only after a restore lands, with the original bytes, so
+/// a later check compares the ledger to what is on disk. A restore that fails
+/// leaves that file's new bytes recorded, because those bytes are still there.
+async fn restore_replaced(
+    ledger: &ReadLedger,
+    pending: &[Pending],
+    handles: &[Arc<crate::rootfd::RootHandle>],
+    written: &[usize],
+    failed_path: &str,
+    error: &crate::rootfd::RootError,
+) -> ToolOutput {
+    let mut restored = Vec::new();
+    let mut stuck: Vec<(&str, String)> = Vec::new();
+    for &index in written {
+        let file = &pending[index];
+        match crate::durable_write::write_file_durably_at(
+            Arc::clone(&handles[index]),
+            file.path.clone(),
+            file.original.as_bytes().to_vec(),
+            false,
+        )
+        .await
+        {
+            Ok(()) => {
+                ledger.record_known(&file.scope_root, &file.path, &file.original);
+                restored.push(file.path.as_str());
+            }
+            Err(restore_error) => stuck.push((file.path.as_str(), restore_error.to_string())),
+        }
+    }
+    let message = if stuck.is_empty() {
+        format!(
+            "failed to write `{failed_path}`: {error}. The files this batch had already \
+             replaced were restored: {}.",
+            quoted_paths(&restored)
+        )
+    } else {
+        let failed = stuck
+            .iter()
+            .map(|(path, restore_error)| {
+                format!(
+                    "`{path}` still has the new bytes; restoring `{path}` failed: {restore_error}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(". ");
+        if restored.is_empty() {
+            format!("failed to write `{failed_path}`: {error}. {failed}.")
+        } else {
+            format!(
+                "failed to write `{failed_path}`: {error}. restored {}. {failed}.",
+                quoted_paths(&restored)
+            )
+        }
+    };
+    ToolOutput::classified_error(stella_protocol::ErrorClass::Environment, message)
+}
+
+fn quoted_paths(paths: &[&str]) -> String {
+    if paths.is_empty() {
+        "none".to_string()
+    } else {
+        paths
+            .iter()
+            .map(|path| format!("`{path}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
