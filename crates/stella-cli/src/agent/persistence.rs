@@ -1,6 +1,8 @@
 //! Event/telemetry persistence and execution closeout.
 
-use super::audit_writes::{DroppedWrite, audit_write};
+use super::audit_writes::{
+    DroppedWrite, audit_write, retry_store_write, warn_store_write_with_detail,
+};
 use super::*;
 use stella_core::ports::Clock;
 
@@ -503,6 +505,12 @@ pub(crate) struct ExecutionEndOutcome {
     /// Empty whenever `write_ok` is true. Kept rather than collapsed, because
     /// the SQLite result code is the only part of this an operator can act on.
     pub(crate) dropped: Vec<DroppedWrite>,
+    /// Tool-call fold, reflection, usage-hub sync and enterprise telemetry
+    /// writes that did not land. A usage-hub sync that returns false is
+    /// recorded here with no SQLite code, because that bool carries none.
+    /// These stay off `dropped`, so the audit-record counter still counts
+    /// only the three writes above.
+    pub(crate) projections: Vec<DroppedWrite>,
 }
 
 impl ExecutionEndOutcome {
@@ -569,14 +577,32 @@ pub(crate) fn record_execution_end(
     });
     let finish_ok = finish_dropped.is_none();
     dropped.extend(finish_dropped);
-    let _ = store.materialize_tool_calls(execution_id);
-    let _ = store.finalize_execution_reflection(execution_id);
+    let mut projections = Vec::new();
+    if let Some(missed) = retry_store_write("tool calls", || {
+        store.materialize_tool_calls(execution_id).map(|_| ())
+    }) {
+        projections.push(missed);
+    }
+    if let Some(missed) = retry_store_write("execution reflection", || {
+        store.finalize_execution_reflection(execution_id)
+    }) {
+        projections.push(missed);
+    }
+    // `sync_to_usage_default` returns false for an in-memory store and when
+    // the hub cannot be opened. That false is the no-op its contract
+    // promises, so a turn must not warn. The bool cannot name a SQLite
+    // failure, and a second call would open the hub twice.
     let _ = store.sync_to_usage_default(execution_id);
-    let _ = crate::enterprise_telemetry::enqueue_finalized_execution(store, execution_id);
+    if let Err(message) =
+        crate::enterprise_telemetry::enqueue_finalized_execution(store, execution_id)
+    {
+        projections.push(DroppedWrite::without_code("enterprise telemetry", message));
+    }
     ExecutionEndOutcome {
         write_ok: uses_ok && mcp_usage_ok && finish_ok,
         audit_complete,
         dropped,
+        projections,
     }
 }
 
@@ -1041,48 +1067,52 @@ pub(crate) fn persist_event_detailed(
         // "what exactly did this call see". A `let _` made that silent, which
         // is how a workspace can end up with 588k manifest entries, no
         // receipts, and nothing anywhere saying so (#5255).
-        let receipt = store.record_step_manifest(
-            execution_id,
-            &StepManifestRow {
-                turn_instance: *turn_instance,
-                step: *step as u64,
-                call_seq: *call_seq,
-                provider: provider.clone(),
-                // Who actually served a gateway-routed call (#3054) — the
-                // projection that finally lands `upstream_provider` in a
-                // real column instead of only the raw `events` payload.
-                upstream_provider: upstream_provider.clone(),
-                model: model.clone(),
-                call_role: enum_tag(role),
-                effective_budget_tokens: *effective_budget_tokens,
-                calibration_factor: *calibration_factor,
-                estimated_input_tokens: *estimated_input_tokens,
-                // Phase 2 (#713): the two travel together or not at all — a
-                // half-written frame identity would be a hash no id resolves.
-                compiled_frame_id: compiled_frame.as_ref().map(|f| f.compiled_frame_id.clone()),
-                frame_hash: compiled_frame.as_ref().map(|f| f.frame_hash.clone()),
-                // Carried through as-is, `None` included: the receipt records
-                // what the emitter classified, and a store that turned "not
-                // classified" into zero would be the invented number #3621
-                // exists to avoid.
-                stall_seconds_requested: *stall_seconds_requested,
-                blocks: blocks
-                    .iter()
-                    .map(|b| ManifestBlockRow {
-                        block_id: b.block_id.clone(),
-                        cache_zone: enum_tag(&b.cache_zone),
-                        token_cost: Some(b.token_cost),
-                        resident_since_step: b.resident_since_step as u64,
-                        message_index: b.message_index as u64,
-                        call_id: b.call_id.clone(),
-                    })
-                    .collect(),
-            },
-        );
-        if receipt.is_err() {
-            warn_store_write_failed(
+        let receipt = retry_store_write("the prompt receipt", || {
+            store.record_step_manifest(
+                execution_id,
+                &StepManifestRow {
+                    turn_instance: *turn_instance,
+                    step: *step as u64,
+                    call_seq: *call_seq,
+                    provider: provider.clone(),
+                    // Who actually served a gateway-routed call (#3054) — the
+                    // projection that finally lands `upstream_provider` in a
+                    // real column instead of only the raw `events` payload.
+                    upstream_provider: upstream_provider.clone(),
+                    model: model.clone(),
+                    call_role: enum_tag(role),
+                    effective_budget_tokens: *effective_budget_tokens,
+                    calibration_factor: *calibration_factor,
+                    estimated_input_tokens: *estimated_input_tokens,
+                    // Phase 2 (#713): the two travel together or not at all — a
+                    // half-written frame identity would be a hash no id resolves.
+                    compiled_frame_id: compiled_frame.as_ref().map(|f| f.compiled_frame_id.clone()),
+                    frame_hash: compiled_frame.as_ref().map(|f| f.frame_hash.clone()),
+                    // Carried through as-is, `None` included: the receipt records
+                    // what the emitter classified, and a store that turned "not
+                    // classified" into zero would be the invented number #3621
+                    // exists to avoid.
+                    stall_seconds_requested: *stall_seconds_requested,
+                    blocks: blocks
+                        .iter()
+                        .map(|b| ManifestBlockRow {
+                            block_id: b.block_id.clone(),
+                            cache_zone: enum_tag(&b.cache_zone),
+                            token_cost: Some(b.token_cost),
+                            resident_since_step: b.resident_since_step as u64,
+                            message_index: b.message_index as u64,
+                            call_id: b.call_id.clone(),
+                        })
+                        .collect(),
+                },
+            )
+        });
+        if let Some(dropped) = receipt {
+            warn_store_write_with_detail(
                 "the prompt receipt (`stella inspect --diff` and the Observatory's \
                  prompt inspector read it)",
+                store.db_path(),
+                &dropped,
             );
         }
     }

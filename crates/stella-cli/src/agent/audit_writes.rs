@@ -17,6 +17,10 @@
 //! shape of the thing it counts. A session's turns share one store across
 //! threads. A child turn of the self-driving loop reports its own count in
 //! the turn summary, and the loop adds it to this one.
+//!
+//! Tool-call, reflection, usage-hub and telemetry writes at the end of a
+//! turn share the retry. They are reported on the outcome, beside this
+//! count. The count is audit-record holes.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,6 +43,20 @@ pub(crate) struct DroppedWrite {
 }
 
 impl DroppedWrite {
+    /// A loss that has no SQLite result code. The report says so.
+    pub(crate) fn without_code(what: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            what,
+            error: StoreError::Other(message.into()),
+            attempts: 1,
+        }
+    }
+
+    /// Whether SQLite named a result code for this loss.
+    pub(crate) fn has_sqlite_code(&self) -> bool {
+        self.error.sqlite_code().is_some()
+    }
+
     /// One line to act on: the result code, whether the write was asked for
     /// again, and what SQLite said.
     ///
@@ -63,6 +81,23 @@ impl DroppedWrite {
     }
 }
 
+/// Run one store write. Ask again while the database is busy. Do not count
+/// the loss: the caller decides which tally the write belongs to.
+pub(crate) fn retry_store_write(
+    what: &'static str,
+    write: impl FnMut() -> Result<(), StoreError>,
+) -> Option<DroppedWrite> {
+    let retry = stella_store::retry_busy(write);
+    match retry.outcome {
+        Ok(()) => None,
+        Err(error) => Some(DroppedWrite {
+            what,
+            error,
+            attempts: retry.attempts,
+        }),
+    }
+}
+
 /// Run one audit write. Ask again while the database is busy, and count the
 /// write if it is still turned away.
 ///
@@ -73,18 +108,11 @@ pub(crate) fn audit_write(
     what: &'static str,
     write: impl FnMut() -> Result<(), StoreError>,
 ) -> Option<DroppedWrite> {
-    let retry = stella_store::retry_busy(write);
-    match retry.outcome {
-        Ok(()) => None,
-        Err(error) => {
-            add(1);
-            Some(DroppedWrite {
-                what,
-                error,
-                attempts: retry.attempts,
-            })
-        }
+    let dropped = retry_store_write(what, write);
+    if dropped.is_some() {
+        add(1);
     }
+    dropped
 }
 
 /// Audit writes this process has given up on.
@@ -114,16 +142,65 @@ fn add(count: u32) {
     });
 }
 
+/// The sentence under the warning mark: a store write failed and `what` is
+/// now incomplete.
+pub(crate) fn store_write_failed_line(what: &str) -> String {
+    format!("store write failed — {what} for this execution is incomplete")
+}
+
+/// What [`warn_dropped_audit_writes`] says was lost.
+pub(crate) const AUDIT_RECORD: &str = "the audit record (agent uses / MCP usage / outcome)";
+
+/// The audit-drop warning, without the mark. [`warn_dropped_audit_writes`]
+/// prints this.
+pub(crate) fn audit_drop_warning(db_path: Option<&Path>, dropped: &[DroppedWrite]) -> String {
+    if dropped.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}\n{}",
+        store_write_failed_line(AUDIT_RECORD),
+        dropped_write_report(db_path, dropped)
+    )
+}
+
 /// The plain warning: a store write failed and `what` is now incomplete.
 ///
-/// It is used for writes that have no error left to report, such as the
-/// prompt receipt. It is also the first line of
-/// [`warn_dropped_audit_writes`].
+/// The first line of [`warn_dropped_audit_writes`] and of
+/// [`warn_store_write_with_detail`]. The lines under it name the result code
+/// when the caller still has the error.
 pub(crate) fn warn_store_write_failed(what: &str) {
-    eprintln!(
-        "  {} store write failed — {what} for this execution is incomplete",
-        "⚠".yellow()
-    );
+    eprintln!("  {} {}", "⚠".yellow(), store_write_failed_line(what));
+}
+
+/// The warning text for one refused write: the summary line, then the result
+/// code, the retries and the file.
+pub(crate) fn store_write_with_detail(
+    what: &str,
+    db_path: Option<&Path>,
+    dropped: &DroppedWrite,
+) -> String {
+    format!(
+        "{}\n{}",
+        store_write_failed_line(what),
+        dropped_write_report(db_path, std::slice::from_ref(dropped))
+    )
+}
+
+/// Print [`store_write_with_detail`]. The first line takes the warning mark.
+pub(crate) fn warn_store_write_with_detail(
+    what: &str,
+    db_path: Option<&Path>,
+    dropped: &DroppedWrite,
+) {
+    let text = store_write_with_detail(what, db_path, dropped);
+    match text.split_once('\n') {
+        Some((first, rest)) => {
+            eprintln!("  {} {first}", "⚠".yellow());
+            eprint!("{rest}");
+        }
+        None => eprintln!("  {} {text}", "⚠".yellow()),
+    }
 }
 
 /// Warn about audit writes that were lost, naming each one and the file.
@@ -131,7 +208,7 @@ pub(crate) fn warn_dropped_audit_writes(db_path: Option<&Path>, dropped: &[Dropp
     if dropped.is_empty() {
         return;
     }
-    warn_store_write_failed("the audit record (agent uses / MCP usage / outcome)");
+    warn_store_write_failed(AUDIT_RECORD);
     eprint!("{}", dropped_write_report(db_path, dropped));
 }
 
@@ -215,7 +292,11 @@ mod tests {
         let before = super::dropped_audit_writes();
         let end = crate::agent::record_execution_end(&store, id, &registry, "completed", 0.0, true);
 
-        assert_eq!(super::dropped_audit_writes(), before + 1);
+        // The counter is process-wide. Another closeout in this process can
+        // add to it between the two reads, so the per-call evidence is
+        // `end.dropped`, and the counter only has to move.
+        assert!(super::dropped_audit_writes() > before);
+        assert_eq!(end.dropped.len(), 1);
         assert!(!end.write_ok, "the closeout knows the write was refused");
         let report = dropped_write_report(store.db_path(), &end.dropped);
         assert!(report.contains("MCP usage"), "{report}");

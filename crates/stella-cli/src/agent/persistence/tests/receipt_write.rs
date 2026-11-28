@@ -132,6 +132,42 @@ fn a_failed_receipt_write_reaches_the_caller() {
         "and nothing half-written landed — the receipt and its entries share \
          one transaction"
     );
+
+    // The warning `persist_event_detailed` prints for this refusal. The fixed
+    // sentence is still there, and so is the error the store returned.
+    let dropped = crate::agent::audit_writes::retry_store_write("the prompt receipt", || {
+        store.record_step_manifest(
+            execution_id,
+            &stella_store::StepManifestRow {
+                turn_instance: 0,
+                step: 9,
+                call_seq: 0,
+                provider: "openrouter".into(),
+                upstream_provider: None,
+                model: "moonshotai/kimi-k3".into(),
+                call_role: "worker".into(),
+                effective_budget_tokens: u64::MAX,
+                calibration_factor: 1.0,
+                estimated_input_tokens: 1,
+                compiled_frame_id: None,
+                frame_hash: None,
+                stall_seconds_requested: None,
+                blocks: Vec::new(),
+            },
+        )
+    })
+    .expect("the budget past SQLite's integer range is refused");
+    let warning = crate::agent::audit_writes::store_write_with_detail(
+        "the prompt receipt (`stella inspect --diff` and the Observatory's \
+         prompt inspector read it)",
+        store.db_path(),
+        &dropped,
+    );
+    assert!(warning.contains("prompt receipt"), "{warning}");
+    assert!(
+        warning.contains("INTEGER"),
+        "the refusal's own detail has to be in the warning: {warning}"
+    );
 }
 
 /// The same manifest with a token budget SQLite cannot store, which is a
